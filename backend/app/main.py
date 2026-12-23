@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
+
 
 from app.curated import (
     CURATED_DOCUMENTS,
@@ -69,7 +71,6 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("
 def rewrite_image_urls(text: str) -> str:
     if not text:
         return text
-    # Matches optional ./ or backend/, data/images/ or data\images\, and rewrites to PUBLIC_BASE_URL/static_images/
     return re.sub(
         r'(?:\./|backend[\\/])?data[\\/]images[\\/]',
         f"{PUBLIC_BASE_URL}/static_images/",
@@ -160,17 +161,20 @@ def get_vectorstore():
 
         try:
             if embeddings is None:
-                logger.info("Loading HuggingFace embedding model...")
+                hf_token = os.getenv("HF_TOKEN")
+                if not hf_token:
+                    raise ValueError("HF_TOKEN environment variable is not set.")
 
-                embeddings = HuggingFaceEmbeddings(
-                    model_name="sentence-transformers/all-MiniLM-L6-v2",
-                    model_kwargs={"device": "cpu"},
-                    encode_kwargs={"normalize_embeddings": True}
+                logger.info("Initializing HuggingFace Inference API embeddings...")
+
+                embeddings = HuggingFaceEndpointEmbeddings(
+                    model="sentence-transformers/all-MiniLM-L6-v2",
+                    huggingfacehub_api_token=hf_token,
                 )
 
             vectorstore = PineconeVectorStore(
                 index_name=INDEX_NAME,
-                embedding=embeddings
+                embedding=embeddings,
             )
 
             vectorstore_initialized = True
@@ -277,8 +281,10 @@ def search_combustion_data(request: Request, search_query: SearchRequest):
         seen = set()
 
         # A. Curated NASA PSI records (ONLY run if no specific historical section is requested)
+        # A. Curated NASA PSI records — reserve at least half of top_k slots for Pinecone PDF chunks (which contain images)
         if not search_query.section:
-            curated_hits = _curated_hits(search_query.query, fuel_filter, mission, pillar, top_k)
+            curated_limit = max(1, top_k // 2)
+            curated_hits = _curated_hits(search_query.query, fuel_filter, mission, pillar, curated_limit)
             merged_results = [_curated_result(doc) for doc in curated_hits]
             seen = {_result_key(result.text) for result in merged_results}
 
@@ -388,15 +394,20 @@ def search_combustion_data(request: Request, search_query: SearchRequest):
             print("LangGraph SI response generated successfully.")
 
         # E. Format the response and inject dynamic public image URLs
+
+        def _rewrite_img(val: str) -> str:
+            return re.sub(
+                r'(?:\./|backend[\\/])?data[\\/]images[\\/]',
+                f"{PUBLIC_BASE_URL.rstrip('/')}/static_images/",
+                val or "",
+            )
+
+        
         return SearchResponse(
-            synthesized_answer=synthesized_text.replace(
-                "data/images/", f"{PUBLIC_BASE_URL}/static_images/"
-            ),
+            synthesized_answer=_rewrite_img(synthesized_text),
             raw_results=[
                 SearchResult(
-                    text=result.text.replace(
-                        "data/images/", f"{PUBLIC_BASE_URL}/static_images/"
-                    ),
+                    text=_rewrite_img(result.text),
                     experiment=result.experiment,
                     fuel_state=result.fuel_state,
                     source=result.source,
